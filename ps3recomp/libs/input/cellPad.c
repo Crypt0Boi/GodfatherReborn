@@ -231,6 +231,7 @@ int (*volatile g_pad_weapon_fn)(void) = 0;
 int (*volatile g_pad_drawn_fn)(void) = 0;
 volatile unsigned long long g_pad_fa_cam_ms = 0;   /* v1049A gf_footcam.c: last tick of the game's free-aim camera update (0x60AE0) */   /* v1049H gf_combat.c: 1 = a weapon (gun or melee) is out, 0 = holstered / fists */
 volatile int   g_gf_ffwd = 0;              /* cutscene skip drain active; read by title, video, and audio */
+volatile int gf_action_hold=0;
 volatile int   g_gf_combat_btn = 0;        /* v1087C: port 0 combat buttons held (DIGITAL2 & 0x8F) */
 volatile int   g_gf_cross_held = 0;        /* v1085W: port 0 Cross held this poll (sprint) */
 volatile int   g_gf_classic_aim = 0;       /* v1119L gf_coop_mission.c: 1 = Monk's shooting lesson (s1) -> classic PS3 aiming: RMB = L1 lock-on, mouse = right stick, MMB / Z = R3 */
@@ -3965,6 +3966,11 @@ skip_inject: ;
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
       } }
 
+#if PAD_BACKEND_XINPUT
+    if(port_no==0) {
+        gf_action_hold=(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2]&0x10)!=0;
+    }
+#endif
     /* Analog sticks */
     /* PAD_STICK="lx,ly,rx,ry" (0-255, 128 = centred): hold the analog sticks at
      * fixed positions. Rubber Ducky drives its camera from the sticks and never
