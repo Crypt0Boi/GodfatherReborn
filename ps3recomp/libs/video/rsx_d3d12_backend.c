@@ -6939,7 +6939,7 @@ extern volatile int g_input_kbm;   /* cellPad.c: 1 keyboard/mouse, 0 controller,
 static int s_kg_state = 0, s_kg_cfg = -1;
 /* v197: a table -- the prompt-font atlas (kbm_icons.bin, v193) + the HUD button-prompt textures
  * (kbm_prompts.bin: "IFKBMIC2", u32 n, n x {w, h, fmt, nb, csum, orig L0, KBM L0}; tools/make_kbm_prompts.py) */
-typedef struct { u32 w, h, fmt, nb, csum; u8 *orig, *kbm, *pad, *kbmm; } KgEnt;   /* v1042K: pad = optional controller variant; v1107Z kbmm = KBM in menus (L1/R1 = Q/E) */
+typedef struct { u32 w, h, fmt, nb, csum; u8 *orig, *kbm, *pad, *kbmm, *armed; } KgEnt;   /* v1042K: pad = optional controller variant; v1107Z kbmm = KBM in menus (L1/R1 = Q/E) */
 #define KG_MAX 32
 static KgEnt s_kg[KG_MAX]; static int s_kg_n = 0;
 #define KG_CSUM_KBM 0x4B424D31u
@@ -6956,6 +6956,15 @@ static int kg_add(FILE* f, const u32 h[5], int with_pad, int with_menu)
         free(e->orig); free(e->kbm); free(e->pad); return 0; }
     e->kbmm = NULL;
     if (with_menu) { e->kbmm = (u8*)malloc(e->nb); if (e->kbmm && fread(e->kbmm, 1, e->nb, f) != e->nb) { free(e->kbmm); e->kbmm = NULL; } }
+    e->armed=NULL;
+    if(with_menu && e->kbmm && e->w==512 && e->h==256) {
+        char sig[8]; long mark=ftell(f);
+        if(fread(sig,1,8,f)==8 && !memcmp(sig,"GFXBOX01",8)) {
+            e->armed=(u8*)malloc(e->nb);
+            if(e->armed && fread(e->armed,1,e->nb,f)!=e->nb) { free(e->armed); e->armed=NULL; }
+            if(e->armed) fprintf(stderr,"[Xbox] firearm glyphs loaded\n");
+        } else if(mark>=0) fseek(f,mark,SEEK_SET);
+    }
     s_kg_n++; return 1;
 }
 static int kg_try(const char* path)
@@ -6998,7 +7007,8 @@ static inline int kg_want_kbm(void)
     const int c = g_ui_kbm_glyphs >= 0 ? g_ui_kbm_glyphs : s_kg_cfg;
     extern volatile int g_gf_menu_glyphs;   /* v1107Z cellPad.c: KBM in a menu -> 2 = the menu variant (L1/R1 = Q/E) */
     const int k = c == 2 || (c != 0 && g_input_kbm > 0);
-    return k ? (g_gf_menu_glyphs ? 2 : 1) : 0;
+    extern volatile int gf_xbox_armed;
+    return k ? (g_gf_menu_glyphs ? 2 : 1) : (gf_xbox_armed ? 3 : 0);
 }
 /* v1042K GF_PAD_GLYPHS (default 1): entries with a controller variant (Godfather: SIXAXIS pictograms -> right stick /
  * R3) use it whenever keyboard/mouse prompts are not wanted. */
@@ -7010,6 +7020,7 @@ static inline u32 kg_tag(int kbm, u32 w, u32 h, u32 basef, int cube, u32 cs)
 {
     const int e = kg_hit(w, h, basef, cube, cs);
     if (!e) return 0;
+    if(kbm==3) return s_kg[e-1].armed ? 0x58424f58u : (s_kg[e-1].pad ? KG_CSUM_PAD : 0);
     if (kbm) return (kbm == 2 && s_kg[e - 1].kbmm) ? KG_CSUM_KBMM : KG_CSUM_KBM;
     return (s_kg[e - 1].pad && kg_pad_on()) ? KG_CSUM_PAD : 0;
 }
@@ -7872,8 +7883,8 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         const u32 _nb = dxt ? blkrow * blkrows : w * h * bpp;
         const int _e = kg_hit(w, h, basef, cube, tex_csum_faces(vm_base + off, _nb, 0)) - 1;
         if (_e >= 0 && (_kg_k || (s_kg[_e].pad && kg_pad_on())) && s_kg[_e].nb == _nb && memcmp(vm_base + off, s_kg[_e].orig, _nb) == 0) {
-            _kg_src = _kg_k ? ((_kg_k == 2 && s_kg[_e].kbmm) ? s_kg[_e].kbmm : s_kg[_e].kbm) : s_kg[_e].pad;
-            static int _n = 0; if (_n < 16) { _n++; fprintf(stderr, "[KBMGLYPH] prompt texture %d (%ux%u) -> %s (tex 0x%08X)%c", _e, w, h, _kg_k ? "keyboard/mouse" : "controller variant", off, 10); }
+            _kg_src = _kg_k==3 ? (s_kg[_e].armed ? s_kg[_e].armed : s_kg[_e].pad) : _kg_k ? ((_kg_k == 2 && s_kg[_e].kbmm) ? s_kg[_e].kbmm : s_kg[_e].kbm) : s_kg[_e].pad;
+            static int _n = 0; if (_n < 16) { _n++; fprintf(stderr, "[KBMGLYPH] prompt texture %d (%ux%u) -> %s (tex 0x%08X)%c", _e, w, h, _kg_k==3 ? "Xbox gun" : _kg_k ? "keyboard/mouse" : "controller variant", off, 10); }
         }
     }
     /* v1043X TEX_REPLACE (user: new main-menu logo): replacement textures in the TEX_DUMP file format, named exactly like
