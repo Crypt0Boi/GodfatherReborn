@@ -4975,6 +4975,42 @@ static void rec_zrange(D3D12DrawRecord* dr)
     dr->dbmin = st ? st->depth_bounds_min : 0.0f;   /* v35 */
     dr->dbmax = st ? st->depth_bounds_max : 1.0f;
 }
+/* NV4097_SET_POLYGON_OFFSET_FILL_ENABLE. Capture at record time. Slots are
+ * immutable once published. The five unused raster key bits travel with the
+ * draw and distinguish pipelines in the existing caches, including replays. */
+static struct {int units; float slope;} gf_bias[32];
+static unsigned gf_bias_id(const rsx_state* st) {
+    extern u32 g_rsx_poly_offset_en,g_rsx_poly_offset_scale,g_rsx_poly_offset_bias;
+    if (!(g_rsx_poly_offset_en & 4u)) return 0;
+    static int use=-1;
+    if (use<0) {const char* e=getenv("GF_POLYGON_OFFSET");use=!(e && *e=='0');}
+    if(!use) return 0;
+    float s,b;
+    memcpy(&s,&g_rsx_poly_offset_scale,4); memcpy(&b,&g_rsx_poly_offset_bias,4);
+    if (!(s>=-16.f && s<=16.f && b>=-65536.f && b<=65536.f)) return 0;
+    int d=(int)(b+(b<0.f?-.5f:.5f));
+    if (!d && !s) return 0;
+    /* The two GF 1024-square depth passes use positive offsets 2000 and
+     * 24000 at native resolution. Shrink with the physical texel footprint.
+     * Leave all colour/decal passes and unrelated depth surfaces untouched. */
+    if(st->color_target==0 && st->surface_zeta_offset &&
+       st->surface_clip_w==1024 && st->surface_clip_h==1024 &&
+       (d==2000 || d==24000)) {
+        static int correct=-1;
+        if(correct<0){
+            const char *e=getenv("GF_SHADOW_FIX"), *rp=getenv("SHADOW_RP");
+            correct=!(e && *e=='0') && !(rp && *rp=='0');
+        }
+        if(correct) d/=shres_k();
+    }
+    static unsigned count;
+    for(unsigned i=1;i<=count;++i)
+        if(gf_bias[i].units==d && gf_bias[i].slope==s) return i;
+    if(count>=31) return 0;
+    unsigned k=count+1;
+    gf_bias[k].units=d;gf_bias[k].slope=s;count=k;
+    return k;
+}
 static u32 rsx_cull_key(const rsx_state* st)
 {
     if (!st) return 0;
@@ -4995,7 +5031,7 @@ static u32 rsx_cull_key(const rsx_state* st)
     if (gd < 0) { const char* e = getenv("GUEST_DEPTH_STATE"); gd = (e && *e == '0') ? 0 : 1; }
     if (gd && zs_on()) {
         k |= 0x8000u;
-        if (st->depth_test_enable) k |= 0x100u;
+        if (st->depth_test_enable) k |= 0x100u | (gf_bias_id(st)<<3);
         if (st->depth_mask)        k |= 0x200u;
         k |= (st->depth_func & 7u) << 10;
         k |= rsx_stencil_idx(st) << 16;   /* v33 */
@@ -5317,6 +5353,42 @@ static const u8* fpsnap_get(u32 fp_addr, const u8* src, u32* hout)
  * ... (C).xy / (C).w)  (TXP); C is a float4 whose .z is the reference depth. The
  * texture is bound as the R24 view of the zeta surface; 2x2 PCF like the RSX's. */
 static const char s_shadow_fn[] =
+    "#if RSX_SHRP\n"
+    "float4 gf_weights(float f, float wide) {\n"
+    "    float u = 1-f;\n"
+    "    float4 b = float4(u*u*u,4-6*f*f+3*f*f*f,4-6*u*u+3*u*u*u,f*f*f)/6;\n"
+    "    return lerp(b,float4(u,2-f,1+f,f)*0.25,wide);\n"
+    "}\n"
+    "float gf_quad(float4 depth, float z, float2 slope, float2 offset, float2 wx, float2 wy) {\n"
+    "    float4 plane = z + clamp(dot(slope,offset) + float4(slope.y,slope.x+slope.y,slope.x,0),-RSX_SHRPMAX,RSX_SHRPMAX);\n"
+    "    return dot((float4)(depth <= plane),wx.xyyx*wy.yyxx);\n"
+    "}\n"
+    "float4 gf_shadow(Texture2D t, SamplerState s, float4 c, int proj, int zf) {\n"
+    "    float3 p = proj ? c.xyz / max(1.e-8,c.w) : c.xyz;\n"
+    "    uint W,H; t.GetDimensions(W,H);\n"
+    "    float2 res = float2(W,H);\n"
+    "    float3 dx = ddx(p), dy = ddy(p);\n"
+    "    dx.xy *= res; dy.xy *= res;\n"
+    "    float det = dx.x*dy.y - dx.y*dy.x;\n"
+    "    float2 slope = float2(dx.z*dy.y-dx.y*dy.z,dx.x*dy.z-dy.x*dx.z);\n"
+    "    slope *= det/(det*det+max(1.e-18,1.e-6*dot(dx.xy,dx.xy)*dot(dy.xy,dy.xy)));\n"
+    "    if (!all(isfinite(slope))) slope = 0;\n"
+    "    float2 uv = p.xy;\n"
+    "    float2 border = min(uv,1-uv)*res;\n"
+    "    if ((proj && c.w <= 1.e-8) || !all(isfinite(p)) || any(border <= 0) || p.z <= 0 || p.z >= 1) return (float4)0;\n"
+    "    float2 f = frac(uv*res-0.5);\n"
+    "    float2 width = smoothstep(0.7,2.5,abs(dx.xy)+abs(dy.xy));\n"
+    "    float4 wx = gf_weights(f.x,width.x), wy = gf_weights(f.y,width.y);\n"
+    "    float z = p.z - RSX_SHBIAS * clamp(1024.0/res.x,0.25,1.0);\n"
+    "    float a = gf_quad(t.GatherRed(s,uv,int2(-1,-1)),z,slope,float2(-1,-1)-f,wx.xy,wy.xy);\n"
+    "    a += gf_quad(t.GatherRed(s,uv,int2(1,-1)),z,slope,float2(1,-1)-f,wx.zw,wy.xy);\n"
+    "    a += gf_quad(t.GatherRed(s,uv,int2(-1,1)),z,slope,float2(-1,1)-f,wx.xy,wy.zw);\n"
+    "    a += gf_quad(t.GatherRed(s,uv,int2(1,1)),z,slope,float2(1,1)-f,wx.zw,wy.zw);\n"
+    "    return (saturate(a)*smoothstep(0,2,min(border.x,border.y))).xxxx;\n"
+    "}\n"
+    "#else\n"
+    "#define gf_shadow rsx_shadow\n"
+    "#endif\n"
     "float4 rsx_shadow(Texture2D t, SamplerState s, float4 c, int proj, int zf) {\n"
     "    float3 p = proj ? c.xyz / c.w : c.xyz;\n"
     "    uint W, H; t.GetDimensions(W, H);\n"
@@ -5404,6 +5476,15 @@ static int shadow_key_slot_live(u32 shkey, int i)
 static int fp_shadow_rewrite(char* hlsl, size_t cap, u32 shkey)
 {
     int patched = 0;
+    /* GF uses LEQUAL on maps 10 and 11. Work in physical texels at every
+     * shadow resolution. Limit each depth adjustment independently, and
+     * filter across texel boundaries in GatherRed order BL BR TR TL. */
+    static int gf_filter = -1;
+    if(gf_filter<0){
+        const char *e=getenv("GF_SHADOW_FIX");
+        gf_filter=!(e && *e=='0');
+        fprintf(stderr,"[Local patch] GF shadow filter %d (GF_SHADOW_FIX)%c",gf_filter,10);
+    }
     int sh_units[4], sh_zfs[4];
     const int sh_n = shadow_key_units(shkey, sh_units, sh_zfs);
     for (int si = 0; si < sh_n; si++) {
@@ -5434,7 +5515,8 @@ static int fp_shadow_rewrite(char* hlsl, size_t cap, u32 shkey)
                     proj = 1; tail = r + 4;
                 } else { from = g1e; continue; }
                 char head[64], trail[32], rbuf[1024];
-                snprintf(head, sizeof head, ni ? "rsx_shadow(rsx_tex%d, rsx_samp[%d], " : "rsx_shadow(rsx_tex[%d], rsx_samp[%d], ", u, u);
+                const char *fn = gf_filter && (u==10 || u==11) && zf==3 ? "gf_shadow" : "rsx_shadow";
+                snprintf(head, sizeof head, ni ? "%s(rsx_tex%d, rsx_samp[%d], " : "%s(rsx_tex[%d], rsx_samp[%d], ", fn, u, u);
                 snprintf(trail, sizeof trail, ", %d, %d)", proj, zf);
                 const size_t hl = strlen(head), gl = (size_t)(g1e - a), tl = strlen(trail);
                 const size_t newlen = hl + gl + tl, oldlen = (size_t)(tail - at), used = strlen(hlsl);
@@ -5842,7 +5924,7 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vs_idx, u32 fp_addr, u32 blen
         if (!known && ns < 64) { seen[ns][0] = fp_addr; seen[ns][1] = cube_mask; ns++;
             fprintf(stderr, "[CUBEKEY] fp=0x%X cube_mask=0x%X (distinct pairs=%d)%c",
                     fp_addr, cube_mask, ns, 10); } } }
-    static char hlsl[32768];
+    static char hlsl[65536];
     /* The third parameter is SET_SHADER_CONTROL; the decompiler only reads its
      * 32-bit-exports bit (0x40), which every draw record carries as exp32. Pass
      * it (2026-10-03). The old RSX_FP_CTRL_AUTO guess ("wrote r0 -> export r0")
@@ -6206,6 +6288,16 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vs_idx, u32 fp_addr, u32 blen
                  pd.RasterizerState.DepthBiasClamp = 0.0f;
                  static int _n = 0; if (_n < 4) { _n++; fprintf(stderr, "[COARSEZ] PSO with depth bias %d slope %.1f (level %u)%c",
                                                          s_cz_units[czl], s_cz_slope[czl], czl, 10); } } }
+    { const unsigned bi=(cull>>3)&31u;
+      if(bi) {
+        pd.RasterizerState.DepthBias=gf_bias[bi].units;
+        pd.RasterizerState.SlopeScaledDepthBias=gf_bias[bi].slope;
+        pd.RasterizerState.DepthBiasClamp=0.0f;
+        static unsigned seen;
+        if(!(seen&(1u<<bi))) {seen|=1u<<bi;
+           fprintf(stderr,"[RSX offset] D24 pipeline %u units %d slope %.7g\n",bi,gf_bias[bi].units,gf_bias[bi].slope);}
+      }
+    }
     /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
      * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
      * light accumulation is additive ONE,ONE. */
